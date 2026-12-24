@@ -40,7 +40,7 @@ namespace Compass
 
 	struct Shown
 	{
-		std::vector<std::string> titles;        // by marker number, starting at 1; each a key or text
+		std::vector<std::string> titles;        // by marker number, starting at 1; each a key or text, or empty for no name
 		std::size_t              tracked{ 0 };  // this many belong to the tracked quest, the rest to others
 
 		bool operator==(const Shown&) const = default;
@@ -106,7 +106,7 @@ namespace Compass
 	}
 
 	// ---- other quests' markers are faint
-	inline UE::FNativeFuncPtr originalUpdated{ nullptr };
+	inline Hover::Swap update;
 
 	inline void FadeOthers(UE::UObject* a_hud)
 	{
@@ -141,7 +141,7 @@ namespace Compass
 
 	inline void OnUpdated(UE::UObject* a_hud, UE::FFrame& a_stack, const void* a_result)
 	{
-		originalUpdated(a_hud, a_stack, a_result);
+		update.original(a_hud, a_stack, a_result);
 		FadeOthers(a_hud);
 	}
 
@@ -154,12 +154,9 @@ namespace Compass
 			const auto  widget = UE::StaticFindObject<UE::UClass>(nullptr, nullptr, L"/Game/UI/Modern/HUD/Main/WBP_ModernHud_Main.WBP_ModernHud_Main_C");
 			const auto  updated = widget ? widget->FindFunctionByName(UE::FName{ "UpdateCompassIconMarkers" }) : nullptr;
 			static bool logged = false;
-			if (updated && updated->func && updated->func != OnUpdated && updated->GetOuter() == widget && updated->parmsSize == 16) {
-				originalUpdated = updated->func;
-				updated->func = OnUpdated;
-				if (!std::exchange(logged, true)) {
-					REX::INFO("compass: watching for new markers");
-				}
+			if (updated && updated->func && updated->GetOuter() == widget && updated->parmsSize == 16 &&
+				Hover::Put(update, updated, OnUpdated, "UpdateCompassIconMarkers") && !std::exchange(logged, true)) {
+				REX::INFO("compass: watching for new markers");
 			}
 		}
 		return original(a_hud);

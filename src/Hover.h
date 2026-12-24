@@ -6,14 +6,16 @@
 // label exist only in the layout for ordinary places; a quest marker shows another layout
 // (just the triangle) and is closed to the mouse. Right after the map creates a quest icon,
 // this moves that icon's own, otherwise unused, button and label onto the triangle.
-// The map already listens for hovering on every icon, so nothing else is needed.
+// The map already listens for hovering on every icon, so nothing else is needed. What the label
+// says is filled in afterwards, from the icon's own hover event. Don't replace the map's
+// OnIconHovered for that: UE4SS mods listen to it, and can't once its code pointer has changed.
 //
 // Clicking a quest marker sends the message the journal sends when a quest is clicked there.
 // It normally carries the quest's place in the journal's list; ours carries the quest's own
 // number on top of kClickedQuest, and the game side (main.cpp) tells the two apart.
 //
-// The tracked quest's marker has a gold outline, and can be bigger. Where markers overlap, the label
-// lists every quest there, and each click moves on to the next one.
+// The tracked quest's marker has an outline in another color, and can be bigger. Where markers
+// overlap, the label lists the quests there, and each click moves on to the next one in that list.
 
 #include "UE/F/FFrame.h"
 #include "UE/F/FLegacyMapMenuIconProperties.h"
@@ -23,6 +25,9 @@
 #include "UE/U/UObject.h"
 #include "UE/F/FStaticConstructObjectParameters.h"
 #include "UE/F/FText.h"
+#include "UE/F/FUObjectArray.h"
+#include "UE/F/FUObjectItem.h"
+#include "UE/F/FWeakObjectPtr.h"
 #include "UE/U/UObjectGlobals.h"
 
 #include "Objective.h"
@@ -208,8 +213,8 @@ namespace Hover
 		return function;
 	}
 
-	// Make the objective's text smaller than the title it was copied from.
-	inline void ShrinkFont(UE::UObject* a_text, float a_factor)
+	// Give the objective's text its own size; it was copied from the title, with the title's.
+	inline void ScaleFont(UE::UObject* a_text, float a_factor)
 	{
 		constexpr std::size_t kPropertiesSize = 0x58;  // UStruct
 		constexpr std::size_t kStructOfProperty = 0x70;  // FStructProperty
@@ -230,7 +235,7 @@ namespace Hover
 	}
 
 	// The label holds one line of text in a frame. Put a column in the frame instead,
-	// with that text at the top and a smaller copy of it, for the objective, underneath.
+	// with that text at the top and a copy of it, usually smaller, for the objective, underneath.
 	inline UE::UObject* AddObjectiveText(UE::UObject* a_label)
 	{
 		const auto title = Child(a_label, "MapWorldIcontext");
@@ -257,7 +262,7 @@ namespace Hover
 			return nullptr;
 		}
 		std::memset(textSlot, 0, 8);  // copied from the title; this one isn't placed anywhere yet
-		ShrinkFont(text, 0.75f);
+		ScaleFont(text, static_cast<float>(Settings::objectiveSize) / 100.0f);
 
 		Call(frame, "SetContent", AddChildParams{ column, nullptr });
 		for (const auto child : { title, text }) {
@@ -325,7 +330,7 @@ namespace Hover
 		Size text;
 		column->ProcessEvent(measure, nullptr);
 		column->ProcessEvent(getSize, &text);
-		if (!(text.width > 1.0 && text.width < 3000.0 && text.height > 1.0 && text.height < 1000.0)) {
+		if (!(text.width > 1.0 && text.width < 3000.0 && text.height > 1.0 && text.height < 3000.0)) {
 			return {};
 		}
 
@@ -408,10 +413,9 @@ namespace Hover
 		double height{ 0.0 };
 	};
 
-	// Where an icon's quest marker was last drawn; no width if that isn't known.
-	inline Area AreaOf(UE::UObject* a_icon)
+	// Where a widget was last drawn; no width if that isn't known.
+	inline Area WidgetArea(UE::UObject* widget)
 	{
-		const auto widget = Child(Child(Child(a_icon, "quest_icon_filling"), "Slot"), "Parent");  // its box, which never grows
 		const auto library = UE::StaticFindObject(nullptr, nullptr, L"/Script/UMG.Default__SlateBlueprintLibrary");
 		const auto getGeometry = widget ? widget->GetClass()->FindFunctionByName(UE::FName{ "GetCachedGeometry" }) : nullptr;
 		const auto size = getGeometry ? (static_cast<std::size_t>(getGeometry->parmsSize) + 7) / 8 * 8 : 0;  // of FGeometry
@@ -420,7 +424,7 @@ namespace Hover
 		if (size < 0x20 || size > 0x80 || !toScreen || !getSize) {
 			static bool logged = false;
 			if (!std::exchange(logged, true)) {
-				REX::ERROR("can't tell where markers are on the screen; overlapping ones won't be listed");
+				REX::ERROR("can't tell where markers are on the screen; overlapping ones won't be listed, and long labels may not fit");
 			}
 			return {};
 		}
@@ -437,17 +441,47 @@ namespace Hover
 		return area;
 	}
 
-	// The quests whose markers overlap this one, one icon for each: this one first, then the
-	// others in a fixed order.
+	// The same for an icon's quest marker.
+	inline Area AreaOf(UE::UObject* a_icon)
+	{
+		return WidgetArea(Child(Child(Child(a_icon, "quest_icon_filling"), "Slot"), "Parent"));  // its box, which never grows
+	}
+
+	// The same for the whole map the icon is on.
+	inline Area MapAreaOf(UE::UObject* a_icon)
+	{
+		auto widget = a_icon;
+		for (int depth = 0; depth < 32; ++depth) {
+			const auto parent = Child(Child(widget, "Slot"), "Parent");
+			if (!parent) {
+				break;
+			}
+			widget = parent;
+		}
+		return widget != a_icon ? WidgetArea(widget) : Area{};
+	}
+
+	// How far up to move something so its bottom is in view, without pushing its top out.
+	constexpr double ShiftUp(double a_top, double a_height, double a_viewTop, double a_viewBottom)
+	{
+		return std::clamp(a_top + a_height - a_viewBottom, 0.0, (std::max)(a_top - a_viewTop, 0.0));
+	}
+	static_assert(ShiftUp(100.0, 50.0, 0.0, 1000.0) == 0.0);    // fits
+	static_assert(ShiftUp(980.0, 50.0, 0.0, 1000.0) == 30.0);   // sticks out below
+	static_assert(ShiftUp(980.0, 2000.0, 0.0, 1000.0) == 980.0);  // taller than the view: start at its top
+	static_assert(ShiftUp(-10.0, 2000.0, 0.0, 1000.0) == 0.0);  // starts above it already
+
+	// The quests whose markers overlap this one, itself included, one icon for each. They're in the
+	// order that clicks go through them, starting at the tracked quest, or at this icon's if none of
+	// them is tracked. The label lists them the same way.
 	inline std::vector<UE::UObject*> Overlapping(UE::UObject* a_icon)
 	{
-		constexpr double          kClose = 0.6;  // of a marker's size
-		std::vector<UE::UObject*> result{ a_icon };
-		const auto                here = Settings::overlappingMarkers ? AreaOf(a_icon) : Area{};
+		constexpr double kClose = 0.6;  // of a marker's size
+		const auto       here = Settings::overlappingMarkers ? AreaOf(a_icon) : Area{};
 		if (!(here.width > 1.0 && here.height > 1.0)) {
-			return result;
+			return { a_icon };
 		}
-		std::map<int, UE::UObject*> others;
+		std::map<int, UE::UObject*> all{ { QuestOf(a_icon), a_icon } };
 		for (const auto icon : QuestIcons(a_icon)) {
 			const auto quest = QuestOf(icon);
 			if (icon == a_icon || quest == QuestOf(a_icon)) {
@@ -455,11 +489,19 @@ namespace Hover
 			}
 			const auto area = AreaOf(icon);
 			if (area.width > 1.0 && std::abs(area.x - here.x) < here.width * kClose && std::abs(area.y - here.y) < here.height * kClose) {
-				others.emplace(quest, icon);
+				all.emplace(quest, icon);
 			}
 		}
-		for (const auto& [quest, icon] : others) {
-			result.push_back(icon);
+		auto first = all.find(Objective::tracked);
+		if (first == all.end()) {
+			first = all.find(QuestOf(a_icon));
+		}
+		std::vector<UE::UObject*> result;
+		for (auto it = first; it != all.end(); ++it) {
+			result.push_back(it->second);
+		}
+		for (auto it = all.begin(); it != first; ++it) {
+			result.push_back(it->second);
 		}
 		return result;
 	}
@@ -478,12 +520,11 @@ namespace Hover
 	// Make the tracked quest's marker stand out.
 	inline void Highlight(UE::UObject* a_icon)
 	{
-		using Color = std::array<float, 4>;
-		constexpr Color kGold{ 1.0f, 0.62f, 0.12f, 1.0f };
+		using Settings::Color;
 
 		const auto quest = QuestOf(a_icon);
 		const auto filling = Child(a_icon, "quest_icon_filling");
-		if ((!Settings::goldOutline && Settings::trackedSize == 100) || !filling || quest <= 0) {
+		if ((!Settings::outline && Settings::trackedSize == 100) || !filling || quest <= 0) {
 			return;
 		}
 		// The outline can't be found by name; it's the other picture next to the filling.
@@ -511,7 +552,7 @@ namespace Hover
 			Call(part, "SetRenderTransformPivot", Size{ 0.5, 1.0 });  // grow from the point, which marks the place
 			Call(part, "SetRenderScale", Size{ scale, scale });
 		}
-		Call(outline, "SetColorAndOpacity", tracked && Settings::goldOutline ? kGold : *normal);
+		Call(outline, "SetColorAndOpacity", tracked && Settings::outline ? Settings::outlineColor : *normal);
 	}
 
 	inline void ShowDetails(UE::UObject* a_icon)
@@ -521,23 +562,20 @@ namespace Hover
 			return;
 		}
 
-		// Of overlapping quests, the tracked one goes first.
-		auto here = Overlapping(a_icon);
-		for (std::size_t i = 1; i < here.size(); ++i) {
-			if (QuestOf(here[i]) == Objective::tracked) {
-				std::swap(here[0], here[i]);
-				break;
-			}
-		}
+		const auto here = Overlapping(a_icon);
 		const auto objectiveOf = [](UE::UObject* a_other) {
 			return Settings::hoverObjectives ? Objective::Wrap(Objective::Text(static_cast<float>(QuestOf(a_other)))) : std::wstring{};
 		};
-		auto objective = objectiveOf(here[0]);
+		constexpr std::size_t kMost = 6;  // more than this would make the label too tall
+		auto                  objective = objectiveOf(here[0]);
 		if (here.size() > 1) {
 			SetText(Child(label, "MapWorldIcontext"), TitleOf(here[0]));
-			for (std::size_t i = 1; i < here.size(); ++i) {
+			for (std::size_t i = 1; i < (std::min)(here.size(), kMost); ++i) {
 				const auto other = objectiveOf(here[i]);
 				objective += (objective.empty() ? L"+ " : L"\n+ ") + TitleOf(here[i]) + (other.empty() ? L"" : L"\n" + other);
+			}
+			if (here.size() > kMost) {
+				objective += std::format(L"\n+ {}{}", here.size() - kMost, Objective::InEnglish() ? L" more" : L"");
 			}
 		}
 		auto       text = FindObjectiveText(label);
@@ -560,55 +598,131 @@ namespace Hover
 		// tops level. Its position counts from the middle of the left edge of a box 46 wide and
 		// high, with the triangle drawn 20 above it.
 		if (const auto rightOfIcon = Variable(label, "IsIconOnLeft", 1)) {
-			const auto x = Read<bool>(rightOfIcon, 0) ? 54.0 - picture.width * kFrameLeft : -8.0 + picture.width * (1.0 - kFrameRight);
-			Call(Child(label, "Slot"), "SetPosition", std::array{ x, -43.0 - picture.height * kFrameTop });
+			constexpr double kBox = 46.0;
+			constexpr double kTop = -43.0;
+			constexpr double kMargin = 8.0;
+			const auto       x = Read<bool>(rightOfIcon, 0) ? 54.0 - picture.width * kFrameLeft : -8.0 + picture.width * (1.0 - kFrameRight);
+
+			// A tall one low on the screen would run off it, so move that up.
+			double     up = 0.0;
+			const auto box = AreaOf(a_icon);
+			const auto map = MapAreaOf(a_icon);
+			if (picture.height > 0.0 && box.width > 1.0 && map.height > box.height) {
+				const auto scale = box.width / kBox;
+				const auto top = box.y + box.height / 2.0 + kTop * scale;
+				const auto height = (picture.height * (kFrameBottom - kFrameTop) + kMargin) * scale;
+				up = ShiftUp(top, height, map.y, map.y + map.height) / scale;
+			}
+			Call(Child(label, "Slot"), "SetPosition", std::array{ x, kTop - picture.height * kFrameTop - up });
 		}
 		Call(Child(a_icon, "Slot"), "SetZOrder", std::int32_t{ 50 });  // above other markers; the map restores it afterwards
 	}
 
-	// Two checkpoints for the log: did the mouse reach a marker, and was the map told to show its title?
+	// One of our functions put in place of a widget's own.
+	struct Swap
+	{
+		UE::FNativeFuncPtr             original{ nullptr };
+		std::set<const UE::UFunction*> functions;       // a widget class can be loaded more than once
+		bool                           taken{ false };  // another mod has put its own there since
+	};
+
+	// Only once for each function. If another mod takes one over after us, its function calls ours,
+	// so taking it back would leave the two calling each other without end.
+	inline bool Put(Swap& a_swap, UE::UFunction* a_function, UE::FNativeFuncPtr a_ours, const char* a_name)
+	{
+		if (a_function->func == a_ours) {
+			return false;
+		}
+		if (a_function->func != a_swap.original && a_swap.functions.contains(a_function)) {
+			if (!std::exchange(a_swap.taken, true)) {
+				REX::INFO("another mod has taken over {} since; leaving it that way", a_name);
+			}
+			return false;
+		}
+		a_swap.original = a_function->func;
+		a_swap.functions.insert(a_function);
+		a_function->func = a_ours;
+		return true;
+	}
+
 	constexpr std::int32_t     kClickedQuest = 0x51000000;
 	inline std::atomic<bool>   clickable{ false };    // the game side is ready for our clicks
-	inline UE::UObject*        mapScreen{ nullptr };  // the map menu's view model, noted whenever icons arrive
 	constexpr std::int32_t     kStopTracking = 0xFFFF;  // in place of a quest's number
-	inline UE::FNativeFuncPtr  originalClicked{ nullptr };
+	inline Swap                clicked;
+
+	// The map menu's view model, noted whenever icons arrive. The game may throw it away later.
+	inline UE::FWeakObjectPtr mapScreen;
+
+	inline UE::UObject* MapScreen()
+	{
+		const auto [index, serial] = std::bit_cast<std::array<std::int32_t, 2>>(mapScreen);
+		const auto item = serial ? UE::FUObjectArray::GetSingleton()->IndexToObject(index) : nullptr;
+		return item && item->serialNumber == serial ? static_cast<UE::UObject*>(item->object) : nullptr;
+	}
 
 	// The map shows the active quest in a panel. The game never takes that down while the map
 	// is open, so do it from here.
 	inline void HideQuestPanel()
 	{
 		using Panel = std::array<std::byte, sizeof(UE::FLegacyMapMenuQuestProperties)>;
-		const auto current = Variable(mapScreen, "ActiveQuestData", sizeof(Panel));
-		const auto set = Function(mapScreen, "SetActiveQuestData", sizeof(Panel));
+		const auto screen = MapScreen();
+		const auto current = Variable(screen, "ActiveQuestData", sizeof(Panel));
+		const auto set = Function(screen, "SetActiveQuestData", sizeof(Panel));
 		if (!current || !set) {
 			REX::ERROR("the map's quest panel can't be hidden");
 			return;
 		}
 		alignas(8) Panel panel = Read<Panel>(current, 0);  // the map screen makes its own copy
 		panel[offsetof(UE::FLegacyMapMenuQuestProperties, isActive)] = std::byte{ 0 };
-		mapScreen->ProcessEvent(set, &panel);
+		screen->ProcessEvent(set, &panel);
 	}
 
-	// What a click on this marker leads to: a quest's number, or 0 for none.
+	// Where a click leads, from the quests that share a place in the order Overlapping gives: a
+	// quest's number, or 0 to stop tracking. It stops once each of them has had its turn, starting
+	// from the one that was tracked before the first of these clicks. A click long after the last
+	// one, perhaps on another visit to the map, starts over.
+	class Round
+	{
+	public:
+		using Time = std::chrono::steady_clock::time_point;
+
+		int Next(const std::vector<int>& a_quests, int a_tracked, bool a_stops, Time a_now)
+		{
+			constexpr std::chrono::seconds kLong{ 20 };
+			const bool                     late = a_now - std::exchange(when, a_now) > kLong;
+			if (a_quests.front() != a_tracked) {
+				first = last = a_quests.front();  // none of them is tracked yet
+				return last;
+			}
+			if (late || last != a_tracked || std::ranges::find(a_quests, first) == a_quests.end()) {
+				first = a_tracked;  // or it was tracked some other way, or at another place
+			}
+			const auto next = a_quests.size() > 1 ? a_quests[1] : a_tracked;
+			last = next == first && a_stops ? 0 : next;
+			return last;
+		}
+
+	private:
+		int  first{ 0 };  // the quest this round started with
+		int  last{ 0 };   // where the last click led
+		Time when{};
+	};
+
 	inline int NextQuest(UE::UObject* a_icon)
 	{
-		const auto here = Overlapping(a_icon);
-		const auto tracked = Objective::tracked.load();
-		const auto it = std::ranges::find_if(here, [&](const auto a_other) { return QuestOf(a_other) == tracked; });
-		if (it == here.end()) {
-			return QuestOf(here.front());
+		static Round     round;
+		std::vector<int> quests;
+		for (const auto icon : Overlapping(a_icon)) {
+			quests.push_back(QuestOf(icon));
 		}
-		if (it + 1 != here.end()) {
-			return QuestOf(*(it + 1));
-		}
-		return Settings::clickAgainToStop ? 0 : QuestOf(here.front());
+		return round.Next(quests, Objective::tracked, Settings::clickAgainToStop, std::chrono::steady_clock::now());
 	}
 
 	inline void OnClicked(UE::UObject* a_icon, UE::FFrame& a_stack, const void* a_result)
 	{
 		if (clickable && QuestOf(a_icon) > 0 && IsQuestIcon(a_icon)) {
 			const auto quest = NextQuest(a_icon);
-			if (Call(mapScreen, "RegisterSendClickedQuest", kClickedQuest + (quest ? quest : kStopTracking))) {
+			if (Call(MapScreen(), "RegisterSendClickedQuest", kClickedQuest + (quest ? quest : kStopTracking))) {
 				REX::INFO("clicked a quest marker; tracking quest number {}", quest);
 				Objective::tracked = quest;
 				if (!quest) {
@@ -624,60 +738,48 @@ namespace Hover
 			}
 			REX::ERROR("a quest marker was clicked, but the map screen can't send it");
 		}
-		originalClicked(a_icon, a_stack, a_result);
+		clicked.original(a_icon, a_stack, a_result);
 	}
 
-	inline UE::FNativeFuncPtr originalEntered{ nullptr };
-	inline UE::FNativeFuncPtr originalHovered{ nullptr };
+	inline Swap entered;
 
+	// The game's part of this tells the map, which shows the icon's label, all before it returns.
 	inline void OnMouseEntered(UE::UObject* a_icon, UE::FFrame& a_stack, const void* a_result)
 	{
-		static bool logged = false;
-		if (!logged && IsQuestIcon(a_icon)) {
-			logged = true;
-			REX::INFO("the mouse reached a quest marker");
-		}
-		originalEntered(a_icon, a_stack, a_result);
-	}
-
-	inline void OnIconHovered(UE::UObject* a_map, UE::FFrame& a_stack, const void* a_result)
-	{
-		const auto icon = a_stack.locals ? *reinterpret_cast<UE::UObject* const*>(a_stack.locals) : nullptr;
-		originalHovered(a_map, a_stack, a_result);
-		if (!icon || !IsQuestIcon(icon)) {
+		entered.original(a_icon, a_stack, a_result);
+		if (!IsQuestIcon(a_icon)) {
 			return;
 		}
-		if (!Settings::hoverLabels) {
-			if (const auto hide = Function(icon, "HidePopup", 0)) {
-				icon->ProcessEvent(hide, nullptr);
-			}
-			return;
+		constexpr std::uint8_t kCollapsed = 1;
+		const auto             label = Child(a_icon, "map_popup");
+		const auto             getVisibility = Function(label, "GetVisibility", 1);
+		std::uint8_t           visibility = kCollapsed;
+		if (getVisibility) {
+			label->ProcessEvent(getVisibility, &visibility);
 		}
-		ShowDetails(icon);
-
 		static bool logged = false;
-		if (!logged) {
-			logged = true;
-			const auto   label = Child(icon, "map_popup");
-			const auto   getVisibility = Function(label, "GetVisibility", 1);
-			std::uint8_t visibility = 255;
-			if (getVisibility) {
-				label->ProcessEvent(getVisibility, &visibility);
-			}
-			REX::INFO("the map was asked to show a quest title; label visibility is {}", visibility);
+		if (!std::exchange(logged, true)) {
+			REX::INFO("the mouse reached a quest marker; its label's visibility is {}", visibility);
+		}
+		if (visibility == kCollapsed) {
+			return;  // the map chose not to show it, as when a controller is in use
+		}
+		if (Settings::hoverLabels) {
+			ShowDetails(a_icon);
+		} else if (const auto hide = Function(a_icon, "HidePopup", 0)) {
+			a_icon->ProcessEvent(hide, nullptr);
 		}
 	}
 
-	inline void Watch(UE::UClass* a_class, const char* a_name, UE::FNativeFuncPtr a_hook, UE::FNativeFuncPtr& a_original)
+	inline void Watch(UE::UClass* a_class, const char* a_name, UE::FNativeFuncPtr a_ours, Swap& a_swap)
 	{
 		const auto function = a_class->FindFunctionByName(UE::FName{ a_name });
-		if (function && function->GetOuter() == a_class && function->func && function->func != a_hook) {
-			a_original = function->func;
-			function->func = a_hook;
+		if (function && function->GetOuter() == a_class && function->func) {
+			Put(a_swap, function, a_ours, a_name);
 		}
 	}
 
-	inline UE::FNativeFuncPtr originalCreated{ nullptr };
+	inline Swap created;
 
 	inline void OnIconCreated(UE::UObject* a_map, UE::FFrame& a_stack, const void* a_result)
 	{
@@ -691,14 +793,16 @@ namespace Hover
 			         Read<bool>(params->data, offsetof(UE::FLegacyMapMenuIconProperties, isTargetable));
 		}
 
-		originalCreated(a_map, a_stack, a_result);
+		created.original(a_map, a_stack, a_result);
 
 		if (icon && wanted) {
-			Watch(icon->GetClass(), "BndEvt__WBP_LegacyMenu_MapIcon_icon_button_K2Node_ComponentBoundEvent_2_OnButtonHoverEvent__DelegateSignature", OnMouseEntered, originalEntered);
-			Watch(icon->GetClass(), "BndEvt__WBP_LegacyMenu_MapIcon_icon_button_K2Node_ComponentBoundEvent_4_OnButtonClickedEvent__DelegateSignature", OnClicked, originalClicked);
-			Watch(a_map->GetClass(), "OnIconHovered", OnIconHovered, originalHovered);
+			Watch(icon->GetClass(), "BndEvt__WBP_LegacyMenu_MapIcon_icon_button_K2Node_ComponentBoundEvent_2_OnButtonHoverEvent__DelegateSignature", OnMouseEntered, entered);
+			Watch(icon->GetClass(), "BndEvt__WBP_LegacyMenu_MapIcon_icon_button_K2Node_ComponentBoundEvent_4_OnButtonClickedEvent__DelegateSignature", OnClicked, clicked);
 			Highlight(icon);
-			const auto         missing = Settings::hoverLabels || Settings::clickToTrack ? MakeHoverable(icon) : nullptr;
+			if (!Settings::hoverLabels && !Settings::clickToTrack) {
+				return;
+			}
+			const auto         missing = MakeHoverable(icon);
 			static const char* last = "";
 			if (missing != last) {
 				last = missing;
@@ -715,7 +819,7 @@ namespace Hover
 	inline void Install()
 	{
 		const auto map = UE::StaticFindObject<UE::UClass>(nullptr, nullptr, L"/Game/UI/Original/GameMenuLayer/Map/WBP_Modern_MapWidget.WBP_Modern_MapWidget_C");
-		const auto created = map ? map->FindFunctionByName(UE::FName{ "OnIconCreated" }) : nullptr;
+		const auto function = map ? map->FindFunctionByName(UE::FName{ "OnIconCreated" }) : nullptr;
 
 		static const char* last = "";
 		const auto         say = [&](const char* a_text) {
@@ -724,19 +828,16 @@ namespace Hover
 				REX::INFO("{}", a_text);
 			}
 		};
-		if (!map || !created) {
+		if (!map || !function) {
 			say(map ? "map screen has no OnIconCreated" : "map screen not loaded yet; will try again next time");
 			return;
 		}
-		if (created->func == OnIconCreated) {
-			return;
-		}
-		if (created->GetOuter() != map || created->parmsSize != sizeof(CreatedParams) || !created->func) {
+		if (function->GetOuter() != map || function->parmsSize != sizeof(CreatedParams) || !function->func) {
 			say("OnIconCreated differs; markers will show without titles");
 			return;
 		}
-		originalCreated = created->func;
-		created->func = OnIconCreated;
-		say("watching for new map icons");
+		if (Put(created, function, OnIconCreated, "OnIconCreated")) {
+			say("watching for new map icons");
+		}
 	}
 }
