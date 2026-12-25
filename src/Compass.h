@@ -8,35 +8,14 @@
 // such marker empty, so the compass shows only the distance. This fills in that name
 // afterwards. The game side (main.cpp) says which quest each number stands for.
 
-#include "UE/F/FText.h"
 #include "UE/T/TArray.h"
 
-#include "Hover.h"
-#include "Objective.h"
+#include "Engine.h"
 #include "Settings.h"
 
 namespace Compass
 {
-	// Game version 1.512.105 (Address Library IDs)
-	constexpr REL::ID     kUpdateHud{ 409487 };
-	constexpr std::size_t kHudTargetsCall = 0x98C;  // asks for the active quest's targets
-	constexpr REL::ID     kConvertMarkers{ 310431 };  // the game's markers -> the compass widget's
-	constexpr REL::ID     kSetMarkers{ 310428 };
-	constexpr std::size_t kSetMarkersCall = 0x2D;
-	constexpr REL::ID     kSetMarkersAsync{ 310429 };
-	constexpr std::size_t kSetMarkersAsyncCall = 0xAA;
-	constexpr REL::ID     kReceiveMarkers{ 304573 };  // interface side, on its main thread
-	constexpr std::size_t kPrepareCall = 0x7E;
-	constexpr REL::ID     kPrepare{ 310430 };
-
-	struct Marker  // FCompassIconMarker
-	{
-		UE::FString name;           // 00 internal: "quest_1", "player_target_2", or a place
-		UE::FText   localisedName;  // 10 what the player sees
-		std::byte   rest[0x18];     // 28 angle, distance, type...
-	};
-	static_assert(sizeof(Marker) == 0x40);
-	static_assert(offsetof(Marker, localisedName) == 0x10);
+	using Marker = Game::CompassMarker;
 
 	struct Shown
 	{
@@ -81,16 +60,11 @@ namespace Compass
 	// Interface side. Can run on a worker thread, as the game's own conversion does. There the
 	// game's texts may not be loaded yet, so don't read or keep the name: look it up anew each
 	// time, as the game does for places, and leave reading it to the widget that shows it.
-	inline void* ConvertMarkers(void* a_hud, void* a_from, UE::TArray<Marker>* a_to)
+	inline void Name(UE::TArray<Marker>& a_markers)
 	{
-		static REL::Relocation<void*(void*, void*, UE::TArray<Marker>*)> original{ kConvertMarkers };
-		static REL::Relocation<void*(UE::FText*, const std::string*)>    translate{ Objective::kTranslate };
-		const auto                                                       result = original(a_hud, a_from, a_to);
-		if (!a_to || !Settings::compassNames) {
-			return result;
-		}
-		const auto current = Current();
-		for (auto& marker : *a_to) {
+		static REL::Relocation<void*(UE::FText*, const std::string*)> translate{ Game::kTranslate };
+		const auto                                                    current = Current();
+		for (auto& marker : a_markers) {
 			const auto number = Number(marker);
 			if (number && number <= current->titles.size() && !current->titles[number - 1].empty()) {
 				std::destroy_at(&marker.localisedName);
@@ -102,17 +76,24 @@ namespace Compass
 				}
 			}
 		}
+	}
+
+	inline void* ConvertMarkers(void* a_hud, void* a_from, UE::TArray<Marker>* a_to)
+	{
+		static REL::Relocation<void*(void*, void*, UE::TArray<Marker>*)> original{ Game::kConvertMarkers };
+		const auto                                                       result = original(a_hud, a_from, a_to);
+		if (a_to) {
+			Game::Contain("the compass's quest names", [&] { Name(*a_to); });
+		}
 		return result;
 	}
 
 	// ---- other quests' markers are faint
-	inline Hover::Swap update;
-
 	inline void FadeOthers(UE::UObject* a_hud)
 	{
-		const auto compass = Hover::Child(a_hud, "WBP_ModernHud_Compass");
-		const auto icons = reinterpret_cast<UE::TArray<UE::UObject*>*>(Hover::Variable(compass, "CompassMarkers", 16));
-		const auto markers = reinterpret_cast<UE::TArray<Marker>*>(Hover::Variable(compass, "CompassIconMarkersArray", 16));
+		const auto compass = Engine::Child(a_hud, "WBP_ModernHud_Compass");
+		const auto icons = reinterpret_cast<UE::TArray<UE::UObject*>*>(Engine::Variable(compass, "CompassMarkers", 16));
+		const auto markers = reinterpret_cast<UE::TArray<Marker>*>(Engine::Variable(compass, "CompassIconMarkersArray", 16));
 		if (!icons || !markers) {
 			return;
 		}
@@ -121,15 +102,15 @@ namespace Compass
 		const auto count = (std::min)(icons->Num(), markers->Num());
 		for (std::int32_t i = 0; i < count; ++i) {
 			const auto icon = (*icons)[i];
-			const auto opacity = Hover::Variable(icon, "RenderOpacity", sizeof(float));
+			const auto opacity = Engine::Variable(icon, "RenderOpacity", sizeof(float));
 			if (!opacity) {
 				continue;
 			}
 			// The compass reuses its icons, so one that was faint may now be something else.
 			const bool other = Number((*markers)[i]) > current->tracked;
-			const auto now = Hover::Read<float>(opacity, 0);
+			const auto now = Game::ReadAt<float>(opacity, 0);
 			if (other ? now != faint : now == faint && faint != 1.0f) {
-				Hover::Call(icon, "SetRenderOpacity", other ? faint : 1.0f);
+				Engine::Call(icon, "SetRenderOpacity", other ? faint : 1.0f);
 
 				static bool logged = false;
 				if (!std::exchange(logged, true)) {
@@ -139,25 +120,36 @@ namespace Compass
 		}
 	}
 
+	inline Engine::Swap update;
+
 	inline void OnUpdated(UE::UObject* a_hud, UE::FFrame& a_stack, const void* a_result)
 	{
 		update.original(a_hud, a_stack, a_result);
-		FadeOthers(a_hud);
+		Game::Contain("fading the compass's other quests", [&] {
+			const Engine::Memory memory;
+			FadeOthers(a_hud);
+		});
 	}
 
-	// Runs just before the interface takes in new markers. The widget may load late or be reloaded.
+	// The widget may load late or be reloaded.
+	inline void Watch()
+	{
+		const auto  widget = Engine::Class(L"/Game/UI/Modern/HUD/Main/WBP_ModernHud_Main.WBP_ModernHud_Main_C");
+		const auto  updated = widget ? widget->FindFunctionByName(UE::FName{ "UpdateCompassIconMarkers" }) : nullptr;
+		static bool logged = false;
+		if (updated && updated->func && updated->GetOuter() == widget && updated->parmsSize == 16 &&
+			Engine::Put(update, updated, OnUpdated, "UpdateCompassIconMarkers") && !std::exchange(logged, true)) {
+			REX::INFO("compass: watching for new markers");
+		}
+	}
+
+	// Runs just before the interface takes in new markers.
 	inline void* Prepare(void* a_hud)
 	{
-		static REL::Relocation<void*(void*)> original{ kPrepare };
+		static REL::Relocation<void*(void*)> original{ Game::kPrepareMarkers };
 		static std::uint32_t                 calls = 0;
 		if (calls++ % 120 == 0) {
-			const auto  widget = UE::StaticFindObject<UE::UClass>(nullptr, nullptr, L"/Game/UI/Modern/HUD/Main/WBP_ModernHud_Main.WBP_ModernHud_Main_C");
-			const auto  updated = widget ? widget->FindFunctionByName(UE::FName{ "UpdateCompassIconMarkers" }) : nullptr;
-			static bool logged = false;
-			if (updated && updated->func && updated->GetOuter() == widget && updated->parmsSize == 16 &&
-				Hover::Put(update, updated, OnUpdated, "UpdateCompassIconMarkers") && !std::exchange(logged, true)) {
-				REX::INFO("compass: watching for new markers");
-			}
+			Game::Contain("watching the compass", [] { Watch(); });
 		}
 		return original(a_hud);
 	}

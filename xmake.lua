@@ -12,7 +12,7 @@ includes("lib/commonlibob64")
 
 -- set project constants
 set_project("ShowAllActiveQuestMarkersOnMap")
-set_version("0.9.5")
+set_version("0.9.6")
 set_license("GPL-3.0")
 set_languages("c++23")
 set_warnings("allextra")
@@ -37,3 +37,13 @@ target("ShowAllActiveQuestMarkersOnMap")
     add_headerfiles("src/**.h")
     add_includedirs("src")
     set_pcxxheader("src/pch.h")
+
+-- what can be tested without the game: xmake test
+target("tests")
+    set_kind("binary")
+    set_default(false)
+    add_deps("commonlibob64")
+    add_files("tests/tests.cpp")
+    add_includedirs("src")
+    set_pcxxheader("src/pch.h")
+    add_tests("all")

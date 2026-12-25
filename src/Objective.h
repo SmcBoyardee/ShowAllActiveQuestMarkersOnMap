@@ -4,18 +4,12 @@
 // entry or, for quests we don't know and in languages other than English, the end of the entry
 // itself. The game side stores the entry, the interface side reads it.
 
-#include "UE/F/FText.h"
-#include "UE/U/UClass.h"
-#include "UE/U/UFunction.h"
-#include "UE/U/UObject.h"
-#include "UE/U/UObjectGlobals.h"
-
+#include "Engine.h"
 #include "Settings.h"
 #include "ShortObjectives.h"
 
 namespace Objective
 {
-	constexpr REL::ID     kTranslate{ 308066 };  // std::string (key or text) -> FText, as every menu does it
 	constexpr std::size_t kMaxLength = 140;
 	constexpr std::size_t kLineLength = 64;  // nearly every objective fits on one line; both count Chinese and Japanese characters twice
 
@@ -43,12 +37,12 @@ namespace Objective
 		return a_quest ? NumberLocked(a_quest) : 0;
 	}
 
-	inline float Remember(const void* a_quest, std::string a_text)
+	inline int Remember(const void* a_quest, std::string a_text)
 	{
 		const std::scoped_lock guard{ lock };
 		const auto             number = NumberLocked(a_quest);
 		entries[number] = std::move(a_text);
-		return static_cast<float>(number);
+		return number;
 	}
 
 	inline const void* Quest(std::int32_t a_number)
@@ -59,13 +53,12 @@ namespace Objective
 
 	inline std::wstring Translate(const std::string& a_text)
 	{
-		static REL::Relocation<void*(UE::FText*, const std::string*)> translate{ kTranslate };
+		static REL::Relocation<void*(UE::FText*, const std::string*)> translate{ Game::kTranslate };
 
 		UE::FText text;
-		translate(&text, &a_text);
-		const auto& string = text.ToString();
-		const auto  data = UE::GetData(string);
-		return data && UE::GetNum(string) > 1 ? std::wstring{ data } : std::wstring{};
+		std::destroy_at(&text);
+		translate(&text, &a_text);  // constructs it
+		return Engine::ToString(text);
 	}
 
 	// The short objectives are in English, so they're only for players who have the game in English.
@@ -77,13 +70,11 @@ namespace Objective
 			UE::FString language;
 		} params;
 		static_assert(sizeof(params) == 0x10);
-		const auto library = UE::StaticFindObject(nullptr, nullptr, L"/Script/Engine.Default__KismetInternationalizationLibrary");
-		const auto get = library ? library->GetClass()->FindFunctionByName(UE::FName{ "GetCurrentLanguage" }) : nullptr;
-		if (get && get->parmsSize == sizeof(params)) {
+		const auto library = Engine::Object(L"/Script/Engine.Default__KismetInternationalizationLibrary");
+		if (const auto get = Engine::Function(library, "GetCurrentLanguage", sizeof(params))) {
 			library->ProcessEvent(get, &params);
 		}
-		const auto         data = UE::GetData(params.language);
-		const std::wstring language = data && UE::GetNum(params.language) > 1 ? data : L"";
+		const auto language = Engine::ToString(params.language);
 
 		static std::optional<std::wstring> last;
 		if (last != language) {
@@ -181,38 +172,64 @@ namespace Objective
 		return result;
 	}
 
+	static_assert(std::ranges::adjacent_find(kShort, std::greater_equal{}, &Short::key) == std::end(kShort), "ShortObjectives.h has to stay in order, each key once");
+
 	inline const Short* Find(std::string_view a_key)
 	{
-		static const auto table = [] {
-			std::unordered_map<std::string_view, const Short*> result;
-			for (const auto& item : kShort) {
-				result.emplace(item.key, &item);
-			}
-			return result;
-		}();
-		const auto it = table.find(a_key);
-		return it != table.end() ? it->second : nullptr;
+		const auto it = std::ranges::lower_bound(kShort, a_key, {}, &Short::key);
+		return it != std::end(kShort) && it->key == a_key ? it : nullptr;
 	}
 
-	inline const Short* FindByText(const std::wstring& a_text)
+	inline std::uint64_t Hash(std::wstring_view a_text)
 	{
-		static const auto table = [] {
-			std::unordered_map<std::uint64_t, const Short*> result;
-			for (const auto& item : kShort) {
-				if (item.textHash) {
-					result.emplace(item.textHash, &item);
-				}
-			}
-			return result;
-		}();
 		std::uint64_t hash = 0xcbf29ce484222325;
 		for (const auto c : a_text) {
 			if ((c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z')) {
 				hash = (hash ^ static_cast<std::uint64_t>(c)) * 0x100000001b3;
 			}
 		}
-		const auto it = table.find(hash);
-		return it != table.end() ? it->second : nullptr;
+		return hash;
+	}
+
+	inline const Short* FindByText(std::wstring_view a_text)
+	{
+		const auto it = std::ranges::find(kShort, Hash(a_text), &Short::textHash);
+		return it != std::end(kShort) ? it : nullptr;
+	}
+
+	// Whether a text has one of the words that nearly every English journal entry has, and that none
+	// has in the game's other languages.
+	inline bool LooksEnglish(std::wstring_view a_text)
+	{
+		constexpr std::wstring_view words[]{ L"the", L"that", L"this", L"with", L"from", L"should", L"must", L"they", L"would" };
+		std::wstring                word;
+		for (std::size_t i = 0; i <= a_text.size(); ++i) {
+			const auto c = i < a_text.size() ? a_text[i] : L' ';
+			if ((c >= L'a' && c <= L'z') || c >= 0x80) {
+				word += c;
+			} else if (c >= L'A' && c <= L'Z') {
+				word += static_cast<wchar_t>(c - L'A' + L'a');
+			} else {
+				if (std::ranges::contains(words, word)) {
+					return true;
+				}
+				word.clear();
+			}
+		}
+		return false;
+	}
+
+	// A key the game has no text for
+	inline bool IsMissing(std::wstring_view a_text)
+	{
+		return a_text.empty() || a_text.starts_with(L"LOC_") || a_text.starts_with(L"[NL]");
+	}
+
+	// Whether an entry still says what the objective was written for. With a fan translation it's in
+	// another language, though the game takes that for English.
+	inline bool IsStillFor(const Short& a_known, std::wstring_view a_text)
+	{
+		return IsMissing(a_text) || Hash(a_text) == a_known.textHash || LooksEnglish(a_text);
 	}
 
 	inline std::string_view Trim(std::string_view a_text)
@@ -222,44 +239,49 @@ namespace Objective
 		return first == std::string_view::npos ? std::string_view{} : a_text.substr(first, a_text.find_last_not_of(space) - first + 1);
 	}
 
-	// The objective of the quest with this number, on one line; empty if there's nothing to show.
-	inline std::wstring Text(float a_number)
+	// The objective for a journal entry, on one line; empty if there's nothing to show. The entry is
+	// its text, or the key of it.
+	inline std::wstring TextFor(const std::string& a_entry)
 	{
-		std::string entry;
-		{
-			const std::scoped_lock guard{ lock };
-			if (a_number >= 1.0f && a_number < static_cast<float>(entries.size())) {
-				entry = entries[static_cast<std::size_t>(a_number)];
-			}
-		}
-		if (entry.empty()) {
+		if (a_entry.empty()) {
 			return {};
 		}
 
+		const auto   text = Translate(a_entry);
+		const Short* known = nullptr;
+		const char*  how = "shown in the game's language";
+		if (InEnglish()) {
+			known = Find(Trim(a_entry));
+			how = "found by its key";
+			if (!known) {
+				known = FindByText(text);
+				how = known ? "found by its text" : "has no short objective";
+			} else if (!IsStillFor(*known, text)) {
+				known = nullptr;
+				how = "isn't in English any more, so it's shown itself";
+			}
+		}
 		// The first few entries go in the log, to show which way they were found.
 		static std::set<std::string> logged;
-		const auto                   log = [&](const char* a_how) {
-			if (logged.size() < 20 && logged.insert(entry).second) {
-				REX::INFO("journal entry {}: \"{}\"", a_how, entry.substr(0, 80));
-			}
-		};
-
-		const bool   english = InEnglish();
-		auto         known = english ? Find(Trim(entry)) : nullptr;
-		std::wstring text;
-		if (!english) {
-			text = Translate(entry);
-			log("shown in the game's language");
-		} else if (!known) {
-			text = Translate(entry);
-			known = FindByText(text);
-			log(known ? "found by its text" : "has no short objective");
-		} else {
-			log("found by its key");
+		if (logged.size() < 20 && logged.insert(a_entry).second) {
+			REX::INFO("journal entry {}: \"{}\"", how, a_entry.substr(0, 80));
 		}
 		if (known) {
 			return std::wstring(known->objective.begin(), known->objective.end());
 		}
-		return text.starts_with(L"LOC_") || text.starts_with(L"[NL]") ? std::wstring{} : Shorten(text);
+		return IsMissing(text) ? std::wstring{} : Shorten(text);
+	}
+
+	// The objective of the quest with this number.
+	inline std::wstring Text(int a_number)
+	{
+		std::string entry;
+		{
+			const std::scoped_lock guard{ lock };
+			if (a_number > 0 && static_cast<std::size_t>(a_number) < entries.size()) {
+				entry = entries[a_number];
+			}
+		}
+		return TextFor(entry);
 	}
 }

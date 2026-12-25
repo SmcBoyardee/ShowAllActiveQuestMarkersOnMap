@@ -29,12 +29,20 @@ namespace Settings
 	inline bool compassOtherNames{ true };  // or only the tracked quest's
 	inline bool compassOtherQuests{ true };
 	inline int  compassOtherOpacity{ 45 };
-	constexpr int kNoLimit = 256;  // as many as there can be
+	constexpr int kNoLimit = (std::numeric_limits<int>::max)();
 	inline int  compassOtherLimit{ kNoLimit };
 	inline int  nextQuestKey{ 0xDD };      // ]
 	inline int  previousQuestKey{ 0xDB };  // [
-	inline bool switchMessage{ true };
-	inline bool switchObjective{ true };
+	inline int  objectiveKey{ 'O' };
+
+	enum class Popup
+	{
+		kNone,
+		kName,  // the quest's name
+		kFull   // and its objective
+	};
+	inline Popup switchPopup{ Popup::kFull };     // on switching quests with a key
+	inline Popup objectivePopup{ Popup::kFull };  // on a new objective
 
 	inline constexpr std::string_view kDefaults =
 		"; Show All Active Quest Markers on Map\r\n"
@@ -81,13 +89,20 @@ namespace Settings
 		"; Keys to switch the tracked quest while playing: a letter, a digit, F1 to F24, one of\r\n"
 		"; [ ] ; ' , . / \\ - =  or Home, End, PageUp, PageDown, Insert, Delete, Up, Down, Left, Right,\r\n"
 		"; Num0 to Num9 (with Num Lock on), Mouse3 (pressing the wheel), Mouse4 or Mouse5. None for no key.\r\n"
-		"; Punctuation goes by its place on a US keyboard: [ and ] are the two keys right of P.\r\n"
+		"; Punctuation goes by its place on a US keyboard: [ and ] are the two keys right of P. Avoid \\\r\n"
+		"; on a UK keyboard: that's the # key there, which can also open the game's console.\r\n"
 		"NextQuest=]\r\n"
 		"PreviousQuest=[\r\n"
-		"; Show the quest's name on the screen when you switch\r\n"
-		"ShowMessage=1\r\n"
-		"; Also show its objective there\r\n"
-		"MessageObjective=1\r\n";
+		"; Key to show the tracked quest's name and objective again: one of those above, or None\r\n"
+		"ObjectiveKey=O\r\n"
+		"\r\n"
+		"[Popups]\r\n"
+		"; What appears on the screen when you switch quests with NextQuest or PreviousQuest:\r\n"
+		"; Full (the quest's name and objective), Name (only its name) or None (nothing)\r\n"
+		"QuestSwitchPopup=Full\r\n"
+		"; What appears when the tracked quest gets a new objective: Full, Name or None, as above.\r\n"
+		"; It comes after the game's own window or message about the quest, which always stays.\r\n"
+		"NewObjectivePopup=Full\r\n";
 
 	inline std::wstring Upper(std::wstring_view a_text)
 	{
@@ -238,6 +253,35 @@ namespace Settings
 		return std::nullopt;
 	}
 
+	// Full, Name or None. On and off work too.
+	inline std::optional<Popup> ParsePopup(std::wstring_view a_text)
+	{
+		const auto word = Upper(a_text.substr(0, a_text.find_first_of(L" \t;")));
+		if (word == L"FULL") {
+			return Popup::kFull;
+		}
+		if (word == L"NAME") {
+			return Popup::kName;
+		}
+		if (word == L"NONE") {
+			return Popup::kNone;
+		}
+		const auto on = ParseToggle(a_text);
+		return on ? std::optional{ *on ? Popup::kFull : Popup::kNone } : std::nullopt;
+	}
+
+	inline std::string_view NameOf(Popup a_popup)
+	{
+		return a_popup == Popup::kFull ? "Full" : a_popup == Popup::kName ? "Name" : "None";
+	}
+
+	// Until 0.9.5 there were two settings for the pop-up on switching: whether there is one, and
+	// whether it has the objective.
+	inline Popup FromOldPopup(std::optional<bool> a_message, std::optional<bool> a_objective)
+	{
+		return !a_message.value_or(true) ? Popup::kNone : a_objective.value_or(true) ? Popup::kFull : Popup::kName;
+	}
+
 	// A setting's name for the log; they're all plain letters.
 	inline std::string Narrow(std::wstring_view a_text)
 	{
@@ -305,7 +349,7 @@ namespace Settings
 		return parsed;
 	}
 
-	// What the file said before 0.9.5, where that has changed since
+	// What the file said in 0.9.4 and 0.9.5, where that has changed since
 	inline constexpr std::string_view kOldHeader =
 		"; Show All Active Quest Markers On Map\n"
 		"; 1 = on, 0 = off. Restart the game after changing anything here.\n"
@@ -322,7 +366,8 @@ namespace Settings
 		{ "MAP", "CLICKAGAINTOSTOP", "CLICKAGAINTOSTOP", "; Click the tracked quest's marker again to stop tracking it\n" },
 		{ "MAP", "OVERLAPPINGMARKERS", "OVERLAPPINGMARKERS", "; Where markers overlap, list every quest there and let each click move to the next one\n" },
 		{ "COMPASS", "QUESTNAMES", "QUESTNAMES", "; Show the quest's name next to the distance\n", "All", "None" },
-		{ "KEYS", "NEXTQUEST", "NEXTQUEST", "; Switch the tracked quest while playing. Use a letter, a digit, F1 to F24,\n; or one of [ ] ; ' , . / \\ - =   Leave empty for no key.\n" }
+		{ "KEYS", "NEXTQUEST", "NEXTQUEST", "; Switch the tracked quest while playing. Use a letter, a digit, F1 to F24,\n; or one of [ ] ; ' , . / \\ - =   Leave empty for no key.\n" },
+		{ "KEYS", "NEXTQUEST", "NEXTQUEST", "; Keys to switch the tracked quest while playing: a letter, a digit, F1 to F24, one of\n; [ ] ; ' , . / \\ - =  or Home, End, PageUp, PageDown, Insert, Delete, Up, Down, Left, Right,\n; Num0 to Num9 (with Num Lock on), Mouse3 (pressing the wheel), Mouse4 or Mouse5. None for no key.\n; Punctuation goes by its place on a US keyboard: [ and ] are the two keys right of P.\n" }
 	};
 
 	inline std::string WithoutReturns(std::string_view a_text)
@@ -380,6 +425,35 @@ namespace Settings
 		return a_text != before;
 	}
 
+	// Take out the two old settings for the pop-up on switching. Gives what to set the new one to,
+	// with the player's note if there was one; nothing if they aren't there.
+	inline std::optional<std::string> TakeOldPopup(std::string& a_text)
+	{
+		constexpr std::pair<std::string_view, std::string_view> old[]{
+			{ "SHOWMESSAGE", "; Show the quest's name on the screen when you switch\n" },
+			{ "MESSAGEOBJECTIVE", "; Also show its objective there\n" }
+		};
+		std::optional<bool> values[2];
+		std::string         note;
+		bool                found = false;
+		for (std::size_t i = 0; i < 2; ++i) {
+			const auto now = Parse(a_text);
+			const auto entry = Find(now, "KEYS", old[i].first);
+			if (!entry) {
+				continue;
+			}
+			found = true;
+			const auto value = TrimLine(std::string_view{ entry->line }.substr(entry->line.find('=') + 1));
+			values[i] = ParseToggle(std::wstring(value.begin(), value.end()));
+			if (const auto at = value.find(';'); at != std::string_view::npos) {
+				note += " " + std::string{ value.substr(at) };
+			}
+			const auto size = entry->line.size() + (WithoutReturns(entry->comment) == old[i].second ? entry->comment.size() : 0);
+			a_text.erase(entry->end - size, size);
+		}
+		return found ? std::optional{ std::string{ NameOf(FromOldPopup(values[0], values[1])) } + note } : std::nullopt;
+	}
+
 	// The same file with the settings it lacks, each after the one it follows in the defaults.
 	// Also says what changed.
 	inline std::pair<std::string, std::string> AddMissing(std::string a_text)
@@ -389,9 +463,17 @@ namespace Settings
 		}
 		const bool  replaced = Find(Parse(a_text), "MAP", "GOLDOUTLINE");
 		std::string changes = RenewOld(a_text) ? (replaced ? "OutlineColor replaces GoldOutline" : "explanations renewed") : "";
+		const auto  oldPopup = TakeOldPopup(a_text);
+		if (oldPopup) {
+			changes += (changes.empty() ? "" : ", ") + std::string{ "QuestSwitchPopup replaces ShowMessage and MessageObjective" };
+		}
 		std::string previous;  // the default just before, if it's in the same section
 		std::string section;
-		for (const auto& entry : Parse(kDefaults).entries) {
+		for (auto& entry : Parse(kDefaults).entries) {
+			const bool fromOld = oldPopup && entry.key == "QUESTSWITCHPOPUP";
+			if (fromOld) {
+				entry.line = entry.line.substr(0, entry.line.find('=') + 1) + *oldPopup + "\r\n";
+			}
 			if (entry.section != section) {
 				section = entry.section;
 				previous.clear();
@@ -414,7 +496,9 @@ namespace Settings
 					}();
 					a_text += (a_text.empty() ? "[" : "\r\n[") + name + "]\r\n" + entry.comment + entry.line;
 				}
-				changes += (changes.empty() ? "" : ", ") + std::string{ TrimLine(std::string_view{ entry.line }.substr(0, entry.line.find('='))) } + " is new";
+				if (!fromOld) {
+					changes += (changes.empty() ? "" : ", ") + std::string{ TrimLine(std::string_view{ entry.line }.substr(0, entry.line.find('='))) } + " is new";
+				}
 			}
 			previous = entry.key;
 		}
@@ -489,6 +573,15 @@ namespace Settings
 			}
 			a_value = *value;
 		};
+		const auto popup = [&](const wchar_t* a_key, Popup& a_value) {
+			const auto text = read(L"Popups", a_key);
+			const auto value = text ? ParsePopup(*text) : a_value;
+			if (!value) {
+				REX::ERROR("settings: {} should be Full, Name or None; using the default, {}", Narrow(a_key), NameOf(a_value));
+				return;
+			}
+			a_value = *value;
+		};
 		const auto key = [&](const wchar_t* a_key, const wchar_t* a_default) {
 			const auto text = read(L"Keys", a_key).value_or(a_default);
 			const auto code = KeyCode(text);
@@ -539,12 +632,24 @@ namespace Settings
 		}
 		nextQuestKey = key(L"NextQuest", L"]");
 		previousQuestKey = key(L"PreviousQuest", L"[");
-		toggle(L"Keys", L"ShowMessage", switchMessage);
-		toggle(L"Keys", L"MessageObjective", switchObjective);
+		if (nextQuestKey && nextQuestKey == previousQuestKey) {
+			REX::ERROR("settings: NextQuest and PreviousQuest are the same key, so it only switches to the next quest");
+		}
+		objectiveKey = key(L"ObjectiveKey", L"O");
+		if (objectiveKey && (objectiveKey == nextQuestKey || objectiveKey == previousQuestKey)) {
+			REX::INFO("settings: ObjectiveKey is also a key to switch quests, so it only does that");  // no error: it may be new to this file
+			objectiveKey = 0;
+		}
+		if (!read(L"Popups", L"QuestSwitchPopup")) {  // a file that couldn't be updated
+			const auto old = [&](const wchar_t* a_key) { return ParseToggle(read(L"Keys", a_key).value_or(L"")); };
+			switchPopup = FromOldPopup(old(L"ShowMessage"), old(L"MessageObjective"));
+		}
+		popup(L"QuestSwitchPopup", switchPopup);
+		popup(L"NewObjectivePopup", objectivePopup);
 
 		REX::INFO("settings: all quests on world map {:d}, local map {:d}; labels {:d}, objectives {:d} at {}%; outline {:d} ({:.2f} {:.2f} {:.2f}), size {}%; click {:d}, stop {:d}, overlapping {:d}",
 			worldMapQuests, localMapQuests, hoverLabels, hoverObjectives, objectiveSize, outline, outlineColor[0], outlineColor[1], outlineColor[2], trackedSize, clickToTrack, clickAgainToStop, overlappingMarkers);
-		REX::INFO("settings: compass names {}, others {:d} at {}%, limit {}; keys {:X} {:X}, message {:d}, objective {:d}",
-			!compassNames ? "none" : compassOtherNames ? "all" : "tracked", compassOtherQuests, compassOtherOpacity, compassOtherLimit < kNoLimit ? std::to_string(compassOtherLimit) : "all", nextQuestKey, previousQuestKey, switchMessage, switchObjective);
+		REX::INFO("settings: compass names {}, others {:d} at {}%, limit {}; keys {:X} {:X}, objective key {:X}; pop-up on switching {}, on a new objective {}",
+			!compassNames ? "none" : compassOtherNames ? "all" : "tracked", compassOtherQuests, compassOtherOpacity, compassOtherLimit < kNoLimit ? std::to_string(compassOtherLimit) : "all", nextQuestKey, previousQuestKey, objectiveKey, NameOf(switchPopup), NameOf(objectivePopup));
 	}
 }

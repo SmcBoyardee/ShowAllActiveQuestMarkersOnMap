@@ -1,15 +1,23 @@
 #pragma once
 
-// Generated. A short objective for every journal entry that can be current while its quest has
-// markers; "" means the title is enough. Found by the text key in the plugin or, failing that,
-// by a hash (FNV-1a, letters and digits only) of the English journal text.
+// A short objective for every journal entry that can be current while its quest has markers.
+// They're kept here and nowhere else, so change them by hand.
+//
+// key        what the plugin has as the entry's text: the name of one of the game's texts or, for
+//            a few, the text itself
+// textHash   Objective::Hash of the English text, to find the entry by if its key has changed; 0
+//            where another entry has the same text but needs a different objective
+// objective  what to do next, in plain English letters; "" if the quest's title is enough
+//
+// Keep them in the order of their keys, each only once. The build checks that, and "xmake test"
+// checks the rest.
 
 namespace Objective
 {
 	struct Short
 	{
 		std::string_view key;
-		std::uint64_t    textHash;  // 0: not unique
+		std::uint64_t    textHash;
 		std::string_view objective;
 	};
 
